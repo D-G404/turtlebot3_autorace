@@ -2,73 +2,208 @@
 # -*- coding: utf-8 -*-
 
 import rospy
+import math
 import numpy as np
-from std_msgs.msg import Float64
+from std_msgs.msg import Float64, UInt8
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import LaserScan
 
 class ControlLane():
     def __init__(self):
-        self.sub_lane = rospy.Subscriber('/control/lane', Float64, self.cbFollowLane, queue_size=1)
-        self.sub_max_vel = rospy.Subscriber('/control/max_vel', Float64, self.cbGetMaxVel, queue_size=1)
-        self.sub_scan = rospy.Subscriber('/scan', LaserScan, self.cbScan, queue_size=1)
-        self.pub_cmd_vel = rospy.Publisher('/control/cmd_vel', Twist, queue_size=1)
+        self.sub_lane    = rospy.Subscriber('/control/lane',    Float64,   self.cbFollowLane, queue_size=1)
+        self.sub_max_vel = rospy.Subscriber('/control/max_vel', Float64,   self.cbGetMaxVel,  queue_size=1)
+        self.sub_scan    = rospy.Subscriber('/scan',            LaserScan, self.cbScan,        queue_size=1)
 
-        self.lastError = 0
-        self.MAX_VEL = 0.12
+        self.pub_cmd_vel        = rospy.Publisher('/control/cmd_vel',        Twist, queue_size=1)
+        self.pub_pedestrian_warn = rospy.Publisher('/detect/pedestrian_warn', UInt8, queue_size=1)
 
-        # 障碍物状态：'clear' / 'slow' / 'stop'
-        self.obstacle_state = 'clear'
+        self.lastError  = 0
+        self.MAX_VEL    = 0.12
+
+        # -----------------------------------------------------------
+        # 运行模式
+        #   'lane'       : 正常巡线
+        #   'follow'     : 跟车模式（前方 0.4~1.0m 有稳定目标）
+        #   'slow'       : 全方位障碍减速
+        #   'stop'       : 全方位障碍停车
+        #   'pedestrian' : 检测到行人，停车等待
+        # -----------------------------------------------------------
+        self.drive_mode  = 'lane'
+
+        # 各方向最近距离
+        self.dist_front  = 9.9
+        self.dist_left   = 9.9
+        self.dist_right  = 9.9
+        self.dist_rear   = 9.9
+
+        # 跟车目标距离 (m)
+        self.FOLLOW_TARGET = 0.40
+        self.FOLLOW_MAX    = 1.00   # 超过此距离退出跟车模式
+        self.FOLLOW_MIN    = 0.20   # 小于此距离停车（太近了）
+
+        # 障碍阈值
+        self.STOP_DIST = 0.20
+        self.SLOW_DIST = 0.40
 
         rospy.on_shutdown(self.fnShutDown)
 
-    def cbGetMaxVel(self, max_vel_msg):
-        # 交通灯节点会调这个接口限速，障碍优先级更高所以只存值
-        self.MAX_VEL = max_vel_msg.data
+    # ------------------------------------------------------------------
+    def cbGetMaxVel(self, msg):
+        self.MAX_VEL = msg.data
 
+    # ------------------------------------------------------------------
+    # 激光雷达回调：全方位障碍 + 行人检测 + 跟车判断
+    # ------------------------------------------------------------------
     def cbScan(self, scan):
-        # 前方 ±30° 范围（0°正前方，330°~360° + 0°~30°）
-        front_ranges = list(scan.ranges[330:360]) + list(scan.ranges[0:30])
-        # 过滤无效值（0 或 inf）
-        valid = [r for r in front_ranges if 0.01 < r < 3.0]
+        ranges = list(scan.ranges)
+        n      = len(ranges)
 
-        if not valid:
-            self.obstacle_state = 'clear'
+        def sector_min(start, end):
+            """扫描 start~end 度范围内的最近距离"""
+            idx  = range(start % n, end % n) if start < end else \
+                   list(range(start, n)) + list(range(0, end))
+            vals = [ranges[i] for i in idx if 0.01 < ranges[i] < 3.0]
+            return min(vals) if vals else 9.9
+
+        # 四方向最近距离
+        self.dist_front = sector_min(330, 30)
+        self.dist_left  = sector_min(60,  120)
+        self.dist_rear  = sector_min(150, 210)
+        self.dist_right = sector_min(240, 300)
+
+        all_min = min(self.dist_front, self.dist_left,
+                      self.dist_rear,  self.dist_right)
+
+        # ── 行人检测（优先级最高）────────────────────────────────────
+        # 在前方 ±60° 内寻找宽度 0.3~0.8m 的聚类（人形目标）
+        if self.fnDetectPedestrian(ranges, n):
+            self.drive_mode = 'pedestrian'
+            msg = UInt8(); msg.data = 1
+            self.pub_pedestrian_warn.publish(msg)
             return
 
-        min_dist = min(valid)
+        # ── 全方位障碍判断 ───────────────────────────────────────────
+        if all_min < self.STOP_DIST:
+            self.drive_mode = 'stop'
+            return
 
-        if min_dist < 0.25:        # 25cm 内 → 紧急停车
-            self.obstacle_state = 'stop'
-        elif min_dist < 0.50:      # 50cm 内 → 减速
-            self.obstacle_state = 'slow'
-        else:
-            self.obstacle_state = 'clear'
+        if all_min < self.SLOW_DIST:
+            self.drive_mode = 'slow'
+            return
 
+        # ── 跟车判断（前方 0.2~1.0m 有稳定目标）───────────────────
+        if self.FOLLOW_MIN <= self.dist_front <= self.FOLLOW_MAX:
+            self.drive_mode = 'follow'
+            return
+
+        # ── 正常巡线 ─────────────────────────────────────────────────
+        self.drive_mode = 'lane'
+
+    # ------------------------------------------------------------------
+    # 行人检测：前方 ±60° 内找宽度 0.3~0.8m 的连续点簇
+    # ------------------------------------------------------------------
+    def fnDetectPedestrian(self, ranges, n):
+        # 前方 300°~360° + 0°~60°
+        front_idx = list(range(300, 360)) + list(range(0, 60))
+
+        # 转换为直角坐标，距离限制 1.5m 内
+        pts = []
+        for i in front_idx:
+            r = ranges[i]
+            if 0.01 < r < 1.5:
+                angle = math.radians(i)
+                pts.append((r * math.cos(angle), r * math.sin(angle)))
+
+        if len(pts) < 3:
+            return False
+
+        # 简单聚类：找连续相邻点距离 < 0.15m 的点簇
+        clusters = []
+        cluster  = [pts[0]]
+        for i in range(1, len(pts)):
+            dx = pts[i][0] - pts[i-1][0]
+            dy = pts[i][1] - pts[i-1][1]
+            if math.sqrt(dx*dx + dy*dy) < 0.15:
+                cluster.append(pts[i])
+            else:
+                if len(cluster) >= 3:
+                    clusters.append(cluster)
+                cluster = [pts[i]]
+        if len(cluster) >= 3:
+            clusters.append(cluster)
+
+        # 判断聚类宽度是否符合人形 0.3~0.8m
+        for c in clusters:
+            xs = [p[0] for p in c]
+            ys = [p[1] for p in c]
+            width = math.sqrt((max(xs)-min(xs))**2 + (max(ys)-min(ys))**2)
+            if 0.25 < width < 0.85:
+                rospy.logwarn_throttle(1.0,
+                    "[control_lane] PEDESTRIAN detected! width=%.2fm", width)
+                return True
+
+        return False
+
+    # ------------------------------------------------------------------
+    # 车道跟随主控
+    # ------------------------------------------------------------------
     def cbFollowLane(self, desired_center):
-        # 障碍物紧急停车，优先级最高
-        if self.obstacle_state == 'stop':
-            rospy.logwarn_throttle(1.0, "[control_lane] Obstacle! STOP")
-            self.pub_cmd_vel.publish(Twist())
+        twist = Twist()
+
+        # ── 行人停车 ─────────────────────────────────────────────────
+        if self.drive_mode == 'pedestrian':
+            rospy.logwarn_throttle(1.0, "[control_lane] PEDESTRIAN STOP")
+            self.pub_cmd_vel.publish(twist)
             return
 
+        # ── 全方位障碍停车 ───────────────────────────────────────────
+        if self.drive_mode == 'stop':
+            rospy.logwarn_throttle(1.0,
+                "[control_lane] OBSTACLE STOP | F:%.2f L:%.2f R:%.2f B:%.2f",
+                self.dist_front, self.dist_left,
+                self.dist_right, self.dist_rear)
+            self.pub_cmd_vel.publish(twist)
+            return
+
+        # ── 跟车模式 ─────────────────────────────────────────────────
+        if self.drive_mode == 'follow':
+            error_dist = self.dist_front - self.FOLLOW_TARGET
+            if error_dist > 0.15:          # 距离偏远，加速追
+                twist.linear.x = 0.08
+            elif error_dist > 0:           # 略远，慢速跟
+                twist.linear.x = 0.04
+            else:                          # 太近，停车
+                twist.linear.x = 0.0
+            rospy.loginfo_throttle(1.0,
+                "[control_lane] FOLLOW | front=%.2fm target=%.2fm vel=%.2f",
+                self.dist_front, self.FOLLOW_TARGET, twist.linear.x)
+            self.pub_cmd_vel.publish(twist)
+            return
+
+        # ── 车道 PD 控制（含减速叠加）────────────────────────────────
         center = desired_center.data
-        error = center - 500
+        error  = center - 500
 
         Kp = 0.0025
         Kd = 0.007
-
-        angular_z = Kp * error + Kd * (error - self.lastError)
+        angular_z      = Kp * error + Kd * (error - self.lastError)
         self.lastError = error
 
-        # 障碍物减速时限制最大速度
-        vel_limit = 0.05 if self.obstacle_state == 'slow' else self.MAX_VEL
+        if self.drive_mode == 'slow':
+            vel_limit = 0.05
+            rospy.loginfo_throttle(1.0,
+                "[control_lane] SLOW | F:%.2f L:%.2f R:%.2f B:%.2f",
+                self.dist_front, self.dist_left,
+                self.dist_right, self.dist_rear)
+        else:
+            vel_limit = self.MAX_VEL
 
-        twist = Twist()
         twist.linear.x  = min(vel_limit * ((1 - abs(error) / 500) ** 2.2), 0.2)
-        twist.angular.z = -max(angular_z, -2.0) if angular_z < 0 else -min(angular_z, 2.0)
+        twist.angular.z = (-max(angular_z, -2.0) if angular_z < 0
+                           else -min(angular_z,  2.0))
         self.pub_cmd_vel.publish(twist)
 
+    # ------------------------------------------------------------------
     def fnShutDown(self):
         rospy.loginfo("Shutting down. cmd_vel will be 0")
         self.pub_cmd_vel.publish(Twist())
