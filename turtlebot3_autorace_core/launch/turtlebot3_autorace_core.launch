@@ -1,9 +1,23 @@
 <launch>
-  <!-- launch turtlebot3_autorace_camera_pi.launch in the raspberry pi before launch this file -->
-  <!-- launch turtlebot3_bringup pkg - turtlebot3_robot.launch in the raspberry pi before launch this file -->
+  <!--
+    视安护航 — 启动前请先在树莓派上执行：
+      1. roslaunch turtlebot3_bringup turtlebot3_robot.launch
+      2. roslaunch turtlebot3_autorace_camera turtlebot3_autorace_camera_pi.launch
+  -->
 
-    <!-- image brightness & contrast compensation of ground-projected image -->
-    <node pkg="turtlebot3_autorace_core" type="core_node_controller" name="core_node_controller" output="screen" />
+  <!-- 核心调度节点 -->
+  <node pkg="turtlebot3_autorace_core" type="core_node_controller"
+        name="core_node_controller" output="screen" />
 
-    <node pkg="turtlebot3_autorace_core" type="core_mode_decider" name="core_mode_decider" output="screen" />
+  <!-- 模式决策节点 -->
+  <node pkg="turtlebot3_autorace_core" type="core_mode_decider"
+        name="core_mode_decider" output="screen" />
+
+  <!-- V2X 上报节点（上位机IP通过参数传入）-->
+  <node pkg="turtlebot3_autorace_core" type="v2x_reporter"
+        name="v2x_reporter" output="screen">
+    <param name="target_ip"   value="255.255.255.255" />  <!-- 改成上位机IP -->
+    <param name="target_port" value="9999" />
+  </node>
+
 </launch>

@@ -1,46 +1,58 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
-################################################################################
-# Copyright 2018 ROBOTIS CO., LTD.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-################################################################################
-
-# Author: Leon Jung, Gilbert
- 
 import rospy
 import numpy as np
 from std_msgs.msg import Float64
 from geometry_msgs.msg import Twist
+from sensor_msgs.msg import LaserScan
 
 class ControlLane():
     def __init__(self):
-        self.sub_lane = rospy.Subscriber('/control/lane', Float64, self.cbFollowLane, queue_size = 1)
-        self.sub_max_vel = rospy.Subscriber('/control/max_vel', Float64, self.cbGetMaxVel, queue_size = 1)
-        self.pub_cmd_vel = rospy.Publisher('/control/cmd_vel', Twist, queue_size = 1)
+        self.sub_lane = rospy.Subscriber('/control/lane', Float64, self.cbFollowLane, queue_size=1)
+        self.sub_max_vel = rospy.Subscriber('/control/max_vel', Float64, self.cbGetMaxVel, queue_size=1)
+        self.sub_scan = rospy.Subscriber('/scan', LaserScan, self.cbScan, queue_size=1)
+        self.pub_cmd_vel = rospy.Publisher('/control/cmd_vel', Twist, queue_size=1)
 
         self.lastError = 0
         self.MAX_VEL = 0.12
 
+        # 障碍物状态：'clear' / 'slow' / 'stop'
+        self.obstacle_state = 'clear'
+
         rospy.on_shutdown(self.fnShutDown)
 
     def cbGetMaxVel(self, max_vel_msg):
+        # 交通灯节点会调这个接口限速，障碍优先级更高所以只存值
         self.MAX_VEL = max_vel_msg.data
 
-    def cbFollowLane(self, desired_center):
-        center = desired_center.data
+    def cbScan(self, scan):
+        # 前方 ±30° 范围（0°正前方，330°~360° + 0°~30°）
+        front_ranges = list(scan.ranges[330:360]) + list(scan.ranges[0:30])
+        # 过滤无效值（0 或 inf）
+        valid = [r for r in front_ranges if 0.01 < r < 3.0]
 
+        if not valid:
+            self.obstacle_state = 'clear'
+            return
+
+        min_dist = min(valid)
+
+        if min_dist < 0.25:        # 25cm 内 → 紧急停车
+            self.obstacle_state = 'stop'
+        elif min_dist < 0.50:      # 50cm 内 → 减速
+            self.obstacle_state = 'slow'
+        else:
+            self.obstacle_state = 'clear'
+
+    def cbFollowLane(self, desired_center):
+        # 障碍物紧急停车，优先级最高
+        if self.obstacle_state == 'stop':
+            rospy.logwarn_throttle(1.0, "[control_lane] Obstacle! STOP")
+            self.pub_cmd_vel.publish(Twist())
+            return
+
+        center = desired_center.data
         error = center - 500
 
         Kp = 0.0025
@@ -48,26 +60,18 @@ class ControlLane():
 
         angular_z = Kp * error + Kd * (error - self.lastError)
         self.lastError = error
+
+        # 障碍物减速时限制最大速度
+        vel_limit = 0.05 if self.obstacle_state == 'slow' else self.MAX_VEL
+
         twist = Twist()
-        twist.linear.x = min(self.MAX_VEL * ((1 - abs(error) / 500) ** 2.2), 0.2)
-        twist.linear.y = 0
-        twist.linear.z = 0
-        twist.angular.x = 0
-        twist.angular.y = 0
+        twist.linear.x  = min(vel_limit * ((1 - abs(error) / 500) ** 2.2), 0.2)
         twist.angular.z = -max(angular_z, -2.0) if angular_z < 0 else -min(angular_z, 2.0)
         self.pub_cmd_vel.publish(twist)
 
     def fnShutDown(self):
         rospy.loginfo("Shutting down. cmd_vel will be 0")
-
-        twist = Twist()
-        twist.linear.x = 0
-        twist.linear.y = 0
-        twist.linear.z = 0
-        twist.angular.x = 0
-        twist.angular.y = 0
-        twist.angular.z = 0
-        self.pub_cmd_vel.publish(twist) 
+        self.pub_cmd_vel.publish(Twist())
 
     def main(self):
         rospy.spin()

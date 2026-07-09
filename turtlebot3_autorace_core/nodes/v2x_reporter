@@ -1,0 +1,108 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+"""
+v2x_reporter — 将车辆状态通过 UDP Wi-Fi 上报到上位机监控端
+
+上报格式（JSON）：
+{
+  "stamp": 1234567890.123,
+  "pos_x": 0.12,
+  "pos_y": -0.05,
+  "vel_linear": 0.10,
+  "vel_angular": -0.02,
+  "traffic_light": 1,   // 0=未知 1=绿 2=黄 3=红
+  "obstacle_state": "clear",  // clear / slow / stop
+  "mode": 2             // 1=巡线 2=交通灯
+}
+
+使用方法：
+  上位机（电脑）执行：
+    python3 -c "
+    import socket, json
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(('0.0.0.0', 9999))
+    while True:
+        data, addr = s.recvfrom(1024)
+        print(json.loads(data.decode()))
+    "
+
+  树莓派 launch 时传入上位机 IP：
+    <param name="target_ip" value="192.168.x.x"/>
+"""
+
+import rospy
+import socket
+import json
+from std_msgs.msg import UInt8, Float64
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+import tf
+
+class V2XReporter():
+    def __init__(self):
+        # 上位机地址（从 ROS 参数获取，默认广播）
+        self.target_ip   = rospy.get_param('~target_ip', '255.255.255.255')
+        self.target_port = rospy.get_param('~target_port', 9999)
+
+        # UDP socket
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+
+        # 状态缓存
+        self.pos_x          = 0.0
+        self.pos_y          = 0.0
+        self.vel_linear     = 0.0
+        self.vel_angular    = 0.0
+        self.traffic_light  = 0    # 0=未知 1=绿 2=黄 3=红 4=停
+        self.mode           = 1    # 1=巡线 2=交通灯
+
+        # 订阅
+        rospy.Subscriber('/odom',                Odometry, self.cbOdom,         queue_size=1)
+        rospy.Subscriber('/control/cmd_vel',     Twist,    self.cbCmdVel,        queue_size=1)
+        rospy.Subscriber('/detect/traffic_light', UInt8,   self.cbTrafficLight,  queue_size=1)
+        rospy.Subscriber('/core/decided_mode',   UInt8,    self.cbMode,          queue_size=1)
+
+        # 10Hz 定时上报
+        rospy.Timer(rospy.Duration(0.1), self.fnReport)
+
+        rospy.loginfo("[V2X] Reporter started → %s:%d", self.target_ip, self.target_port)
+
+    def cbOdom(self, msg):
+        self.pos_x = round(msg.pose.pose.position.x, 3)
+        self.pos_y = round(msg.pose.pose.position.y, 3)
+
+    def cbCmdVel(self, msg):
+        self.vel_linear  = round(msg.linear.x,  3)
+        self.vel_angular = round(msg.angular.z, 3)
+
+    def cbTrafficLight(self, msg):
+        self.traffic_light = msg.data
+
+    def cbMode(self, msg):
+        self.mode = msg.data
+
+    def fnReport(self, event):
+        payload = {
+            'stamp':         rospy.Time.now().to_sec(),
+            'pos_x':         self.pos_x,
+            'pos_y':         self.pos_y,
+            'vel_linear':    self.vel_linear,
+            'vel_angular':   self.vel_angular,
+            'traffic_light': self.traffic_light,
+            'mode':          self.mode,
+        }
+        try:
+            data = json.dumps(payload).encode('utf-8')
+            self.sock.sendto(data, (self.target_ip, self.target_port))
+        except Exception as e:
+            rospy.logwarn_throttle(5.0, "[V2X] Send failed: %s", str(e))
+
+    def main(self):
+        rospy.spin()
+        self.sock.close()
+
+if __name__ == '__main__':
+    rospy.init_node('v2x_reporter')
+    node = V2XReporter()
+    node.main()
